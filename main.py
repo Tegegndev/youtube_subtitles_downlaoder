@@ -54,6 +54,12 @@ class YouTubeTranscript:
     COOKIE_FILE = "cookies.json"
     REFRESH_INTERVAL = 3600  # 1 hour
     BASE_URL = os.getenv('BASE_URL')
+    APISIMPACIENTES_URL = "translate.apisimpacientes.workers.dev"
+    LANGUAGE_CODES = {
+        'am': 'Amharic',
+        'es': 'Spanish',
+        # Add other language mappings as needed
+    }
 
     def __init__(self, video_url, api_key):
         self.video_url = video_url
@@ -209,35 +215,57 @@ class YouTubeTranscript:
             f.write(srt_content)
         
         logging.info(f"SRT file saved to: {file_path}")
+
+    def translate_with_apisimpacientes(self, text, lang):
+        """Translates text using the apisimpacientes API."""
+        try:
+            language_name = self.LANGUAGE_CODES.get(lang, lang)
+            response = requests.get(f"https://{self.APISIMPACIENTES_URL}/", params={"language": language_name, "text": text})
+            if response.status_code == 200:
+                return response.json().get("response", text)
+            else:
+                logging.error(f"Apisimpacientes translation failed: {response.text}")
+                return text
+        except requests.RequestException as e:
+            logging.error(f"Apisimpacientes request exception: {str(e)}")
+            return text
     
-    def amharic_translate(self):
+    def translate_srt(self, language='am', provider='google'):
         transcripts = self._get_transcript_data()
         if not transcripts:
             logging.warning("No transcripts available for translation.")
             return
 
-        # Sanitize filename
         video_name = self.get_video_info().get('name', 'video')
         safe_name = "".join([c for c in video_name if c.isalpha() or c.isdigit() or c in " ._-"]).strip()
-        filename = f"am_{safe_name}.srt"
+        filename = f"{language}_{safe_name}.srt"
         full_path = os.path.join('subtitles', filename)
         os.makedirs('subtitles', exist_ok=True)
-        
-        logging.info(f"Starting Amharic translation for {len(transcripts)} segments.")
-        
-        def translate_text(text):
+
+        logging.info(f"Starting {language.upper()} translation for {len(transcripts)} segments using {provider}.")
+
+        def translate_text_google(text):
             try:
-                t = Translator()  # New instance per thread
-                result = t.translate(text, dest='am').text
-                return result
+                t = Translator()
+                return t.translate(text, dest=language).text
             except Exception as e:
-                logging.warning(f"Translation failed for segment: {str(e)}. Using original.")
+                logging.warning(f"Google Translate failed: {str(e)}. Using original.")
                 return text
 
-        # Parallel translation
+        def translate_text_apisimpacientes(text):
+            return self.translate_with_apisimpacientes(text, language)
+
+        if provider == 'google':
+            translate_function = translate_text_google
+        elif provider == 'apisimpacientes':
+            translate_function = translate_text_apisimpacientes
+        else:
+            logging.error(f"Invalid provider: {provider}. Defaulting to Google Translate.")
+            translate_function = translate_text_google
+
         texts = [s['text'] for s in transcripts]
         with ThreadPoolExecutor(max_workers=5) as executor:
-            translated_texts = list(executor.map(translate_text, texts))
+            translated_texts = list(executor.map(translate_function, texts))
 
         logging.info("Translation completed. Generating SRT file.")
         srt_lines = []
@@ -245,28 +273,43 @@ class YouTubeTranscript:
             start_time = self._format_time(segment['start'])
             end_time = self._format_time(segment['end'])
             srt_lines.append(f"{i}\n{start_time} --> {end_time}\n{translated_text}\n")
-            
+
         with open(full_path, 'w', encoding='utf-8') as f:
             f.write("\n".join(srt_lines))
-        logging.info(f"Amharic translation saved to {full_path}")
+        logging.info(f"{language.upper()} translation saved to {full_path}")
 
 if __name__ == "__main__":
-    yt = YouTubeTranscript("https://www.youtube.com/watch?v=WOvj84xq_fc",api_key)
+    yt = YouTubeTranscript("https://www.youtube.com/watch?v=WOvj84xq_fc", api_key)
     srt = yt.get_srt()
     print(srt[:500])
     if srt.startswith("Error"):
         print("Failed to retrieve transcript data. Skipping further processing.")
-        
     else:
         print(yt.get_video_info())
         yt.save_to_srt()
-        yt.amharic_translate()
-        # Print Amharic version
+
+        # Translate to Amharic using Google Translate
+        yt.translate_srt(language='am', provider='google')
+
+        # Translate to Spanish using the new API
+        yt.translate_srt(language='es', provider='apisimpacientes')
+
+        # Print translated versions
         video_name = yt.get_video_info()['name']
         safe_name = "".join([c for c in video_name if c.isalpha() or c.isdigit() or c in " ._-"]).strip()
+
         amharic_path = os.path.join('subtitles', f"am_{safe_name}.srt")
         if os.path.exists(amharic_path):
             with open(amharic_path, 'r', encoding='utf-8') as f:
+                print("\nAmharic (Google Translate):")
                 print(f.read()[:500])
         else:
             print("Amharic SRT file not found.")
+
+        spanish_path = os.path.join('subtitles', f"es_{safe_name}.srt")
+        if os.path.exists(spanish_path):
+            with open(spanish_path, 'r', encoding='utf-8') as f:
+                print("\nSpanish (Apisimpacientes):")
+                print(f.read()[:500])
+        else:
+            print("Spanish SRT file not found.")
